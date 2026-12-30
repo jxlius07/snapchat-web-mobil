@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Snapchat Web Mobil
 // @description  Snapchat Web als Handy-Ansicht mit Menueleiste
-// @version      0.43
+// @version      0.44
 // @updateURL    https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @downloadURL  https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @match        https://web.snapchat.com/*
@@ -34,7 +34,7 @@
   let flip = store.get('scm-flip', '1') === '1';
   // Austausch mit dem Kamerateil, der im Kontext der Seite laufen muss
   const D = document.documentElement.dataset;
-  const sync = () => { D.scmMode = mode; D.scmFlip = flip ? '1' : ''; D.scmLens = ''; D.scmSmooth = '1'; D.scmSelfie = store.get('scm-selfie', '1') === '1' ? '1' : ''; };
+  const sync = () => { D.scmMode = mode; D.scmFlip = flip ? '1' : ''; D.scmLens = ''; D.scmSmooth = '1'; D.scmSelfie = store.get('scm-selfie', '1') === '1' ? '1' : ''; D.scmTurn = store.get('scm-turn', ''); D.scmRecTurn = store.get('scm-rec-turn', ''); };
   sync();
 
   // Original: Snapchat unveraendert. HD: hoehere Aufloesung anfordern.
@@ -362,7 +362,7 @@
           v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:.01;pointer-events:none';
           v.srcObject = new MediaStream([track]);
           document.body.append(v);
-          const css = filming && !!pv && cssFlip(pv); // Vorschau erst beim Anzeigen gespiegelt: Aufnahme genauso drehen
+          const css = filming && !!pv && cssFlip(pv) !== !!D.scmRecTurn; // Vorschau erst beim Anzeigen gespiegelt: Aufnahme genauso drehen
           const big = filming && D.scmCam && (css || !small()) ? plain(small() ? 720 : 1080, small() ? 1280 : 1920) : null, bx = big && big.getContext('2d', { alpha: false });
           if (css && bx) bx.setTransform(-1, 0, 0, 1, big.width, 0);
           let last = 0;
@@ -822,7 +822,7 @@
   let sharp = null, drawn = 0, film = null;
   const owner = new WeakMap(); // Spur -> Kamera, zu der sie gehoert
   let cams = 0;
-  const small = () => { try { return localStorage.getItem('scm-film-hd') !== '1'; } catch (e) { return true; } };
+  const small = () => { try { return localStorage.getItem('scm-film-hd') === '0'; } catch (e) { return false; } };
   // Zuschneiden, Spiegeln und Kopieren kostet viel Zeit. Das macht ein eigener Prozess, sonst haengen Bild und Ton.
   const painter = `let c, x;
     onmessage = e => {
@@ -933,12 +933,25 @@
   };
   // Ist die sichtbare Vorschau das Spiegelbild unserer Kameraflaeche? Aufnahmen muessen so herum sein wie die Vorschau.
   // Bei fast symmetrischen Bildern laesst sich das nicht messen, dann gilt das letzte sichere Ergebnis.
-  let sure = true;
+  let sure = true, votes = 0, vote = null; // votes: wie oft hintereinander dasselbe gemessen
   function turned(pv, same, flipped) {
     const css = cssFlip(pv);
-    if (Math.abs(same - flipped) >= 3) sure = (flipped < same) !== css;
-    log('Richtung: ' + (sure ? 'gespiegelt' : 'gleich') + ' (' + same.toFixed(0) + '/' + flipped.toFixed(0) + (css ? ', Anzeige dreht' : '') + ')');
-    return sure;
+    if (votes < 3 && Math.abs(same - flipped) >= 3) sure = (flipped < same) !== css;
+    log('Richtung: ' + (sure ? 'gespiegelt' : 'gleich') + ' (' + same.toFixed(0) + '/' + flipped.toFixed(0) + (css ? ', Anzeige dreht' : '') + ')' + (D.scmRecTurn ? ', Aufnahme umgedreht' : ''));
+    return sure !== !!D.scmRecTurn;
+  }
+  // Misst an der laufenden Vorschau, ob Snapchat unser Bild spiegelt. Danach richtet sich, wie herum es geliefert wird.
+  function learn(cv) {
+    const pv = visible();
+    if (votes >= 3 || taps.size || !D.scmCam || !pv || !pv.videoWidth) return;
+    try {
+      const a = tiny(pv), same = apart(a, tiny(cv)), flipped = apart(a, tiny(cv, true));
+      if (Math.min(same, flipped) >= 16 || Math.abs(same - flipped) < 3) return;
+      const now = (flipped < same) !== cssFlip(pv);
+      votes = now === vote ? votes + 1 : 1;
+      vote = now;
+      if (votes === 3) { sure = now; log('Snapchat zeigt unser Bild ' + (now ? 'gespiegelt' : 'unveraendert') + ' (' + same.toFixed(0) + '/' + flipped.toFixed(0) + ')'); }
+    } catch (e) { /* naechstes Mal */ }
   }
   const visible = () => [...document.querySelectorAll('video')].find(e => e.offsetWidth > 100 && e.srcObject && e.srcObject.getVideoTracks()[0]);
   function better(c) {
@@ -952,7 +965,7 @@
       const pv = visible(), p = pv && pv.videoWidth ? tiny(pv) : null;
       const ps = p ? apart(p, tiny(full)) : 99, pf = p ? apart(p, tiny(full, true)) : 99;
       // Mit sichtbarer Vorschau entscheidet sie. Ist sie schon weg, entscheidet Snapchats Bild.
-      if (Math.min(ps, pf) < 16 ? !turned(pv, ps, pf) : Math.abs(same - flipped) >= 3 ? same < flipped : !sure) return full;
+      if (Math.min(ps, pf) < 16 ? !turned(pv, ps, pf) : (Math.abs(same - flipped) >= 3 ? same < flipped : !sure) !== !!D.scmRecTurn) return full;
       const m = plain(1080, 1920), x = m.getContext('2d');
       x.setTransform(-1, 0, 0, 1, 1080, 0);
       x.drawImage(full, 0, 0);
@@ -1169,7 +1182,7 @@
       spent += performance.now() - t;
       next();
     }
-    function spec(turn) { return { m: !!(D.scmFlip && D.scmCam && !(front && D.scmSelfie)) !== !!turn, z: native ? 1 : zoom }; }
+    function spec(turn) { return { m: (!!D.scmCam && (!!(front && D.scmSelfie) !== sure) !== !!D.scmTurn) !== !!turn, z: native ? 1 : zoom }; }
     function show() {
       if (!gpu) return paint(x, W, H);
       const w = v.videoWidth, h = v.videoHeight, s = spec(), k = Math.max(W / w, H / h) * s.z;
@@ -1185,6 +1198,8 @@
         x.drawImage(v, (W - w * k) / 2, (H - h * k) / 2, w * k, h * k);
     }
     draw();
+    votes = 0; vote = null;
+    const look = setInterval(() => { if (over) clearInterval(look); else if (sharp === self) learn(cv); }, 300);
     const self = { cv, gpu: !!gpu, paint, spec, frame: timestamp => new VideoFrame(v, { timestamp }), on: () => !over && v.videoWidth > 0 };
     if (!taps.size) sharp = self;
     log('Kamera offen: ' + ++cams);
@@ -1254,6 +1269,11 @@
         width: 100% !important; }
       .scm-cam { width: 100% !important; max-width: calc((var(--scm-full) - var(--scm-gap, 40px)) * 0.5625) !important;
         margin: auto !important; }
+      .scm-cam.scm-full { position: fixed !important; inset: 0 !important; width: 100% !important; height: var(--scm-h) !important; min-width: 0 !important;
+        min-height: 0 !important; max-width: none !important; max-height: none !important; margin: 0 !important; border-radius: 0 !important; z-index: 200; background: #000; }
+      .scm-full .scm-fill { width: 100% !important; height: 100% !important; min-width: 0 !important; min-height: 0 !important; max-width: none !important;
+        max-height: none !important; margin: 0 !important; inset: 0 !important; border-radius: 0 !important; box-sizing: border-box !important; }
+      .scm-cam.scm-full video.scm-fill, .scm-cam.scm-full img.scm-fill, .scm-cam.scm-full canvas.scm-fill { object-fit: cover !important; }
       .scm-over { position: relative; z-index: 5; background: transparent !important; }
       .scm-open { overflow: visible !important; }
       .scm-mirror { scale: -1 1 !important; }
@@ -1353,7 +1373,9 @@
       item('Auslöser: ' + (store.get('scm-mouse', '1') === '1' ? 'virtuelle Maus' : 'direkt'), () => {
         store.set('scm-mouse', store.get('scm-mouse', '1') === '1' ? '0' : '1'); drawMenu();
       });
-      const hd = store.get('scm-film-hd', '') === '1';
+      const big = store.get('scm-full', '1') === '1';
+      item('Kamera im Vollbild: ' + (big ? 'an' : 'aus'), () => { store.set('scm-full', big ? '0' : '1'); drawMenu(); camera(); });
+      const hd = store.get('scm-film-hd', '1') !== '0';
       item('Video: ' + (hd ? 'Full HD' : 'flüssig (720p)'), () => { store.set('scm-film-hd', hd ? '0' : '1'); drawMenu(); });
       const chip = store.get('scm-chip', '1') !== '0';
       item('Bildweg: ' + (chip ? 'Grafikchip' : '2D') + ' (Wechsel lädt neu)', () => { store.set('scm-chip', chip ? '0' : '1'); location.reload(); });
@@ -1372,12 +1394,15 @@
       if (D.scmInfo) item('Kamera-Modus: ' + MODES[mode] + ' (tippen wechselt)', () => {
         mode = (mode + 1) % 3; store.set('scm-mode', mode); sync(); drawMenu();
       });
-      item('Spiegelung ausgleichen: ' + (flip ? 'an' : 'aus'), () => {
+      const swap = (text, key) => item(text + ': ' + (store.get(key, '') ? 'an' : 'aus'), () => { store.set(key, store.get(key, '') ? '' : '1'); sync(); drawMenu(); });
+      swap('↔️ Kamera umdrehen (Vorschau und Aufnahme)', 'scm-turn');
+      swap('↔️ Nur Aufnahme umdrehen', 'scm-rec-turn');
+      if (mode !== 2) item('Spiegelung ausgleichen: ' + (flip ? 'an' : 'aus'), () => {
         flip = !flip; store.set('scm-flip', flip ? '1' : '0'); sync(); drawMenu(); camera();
       });
       if (D.scmInfo) item('Snapchat bekommt: ' + (D.scmInfo || 'noch nicht gestartet') + (D.scmFps ? ' · ' + D.scmFps + ' Bilder/s' : ''), () => {});
       item('Layout-Info kopieren', () => { closeMenu(); copyLayout(); });
-      item('Version 0.43', () => {});
+      item('Version 0.44', () => {});
       item('Seite neu laden', () => location.reload());
     }
 
@@ -1439,7 +1464,7 @@
       h.textContent = title;
       const cam = findCam(), snaps = cam ? [...cam.querySelectorAll('video,img,canvas')].slice(0, 4)
         .map(e => e.tagName + (e.srcObject ? ' live' : '')).join(', ') : 'keine Kameraansicht';
-      t.textContent = 'Version 0.43 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
+      t.textContent = 'Version 0.44 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
         'Mikrofon: ' + (D.scmMic || '?') + ' · Tonmodus: ' + (D.scmSession || '?') + ' · Ausloeser: ' + (store.get('scm-mouse', '1') === '1' ? 'Maus' : 'direkt') + '\n' +
         'Ansicht: ' + snaps + '\n' + 'Kennung: ' + navigator.userAgent.replace(/^.*?\) /, '').slice(0, 90) + '\n--- Kamera\n' +
         (D.scmLog || 'leer') + '\n--- Finger\n' + (touchLog.join('\n') || 'nichts');
@@ -1861,7 +1886,7 @@
       const keys = h < base * 0.85; // Tastatur offen, auch wenn der Browser die ganze Seite verkleinert
       const cam = findCam();
       const talk = view === 'chat' && !cam; // offener Chat braucht den Platz
-      const live = document.documentElement.classList.contains('scm-camera') || isClip(cam, liveVideo(cam)); // laufende Kamera bekommt die ganze Hoehe
+      const live = document.documentElement.classList.contains('scm-camera') || fullOn || isClip(cam, liveVideo(cam)); // laufende Kamera bekommt die ganze Hoehe
       const b = talk || live || keys && !cam ? 0 : 56;
       bar.classList.toggle('scm-off', !b || keys);
       // In Kamera und Snap-Vorschau bleibt alles stehen, die Tastatur legt sich nur darueber
@@ -2046,6 +2071,7 @@
       D.scmTalk = view === 'chat' && !cam ? '1' : ''; // offener Chat: echtes Mikrofon fuer Anruf und Sprachnachricht
       chat.querySelectorAll('.scm-cam').forEach(e => e !== cam && e.classList.remove('scm-cam'));
       const vid = liveVideo(cam);
+      wide(cam, vid);
       clips(cam && !vid ? cam : null);
       lens.classList.toggle('scm-off', !vid);
       document.documentElement.classList.toggle('scm-camera', !!vid);
@@ -2076,7 +2102,7 @@
       if (vid) vid.classList.toggle('scm-mirror', flip && lensNow !== 'front' && !(mode === 2 && D.scmZoomRange));
       if (!cam) { if (grown) grow(null, null); return; }
       cam.classList.add('scm-cam');
-      grow(cam, vid);
+      if (!fullOn) grow(cam, vid); else if (grown) grow(null, null);
       if (!vid) for (const e of [chat, ...chat.querySelectorAll('div')]) if (e.scrollTop > 0 && !e.closest('.swiper-vertical')) upright(e);
       for (let p = cam; p && p !== chat; p = p.parentElement)
         for (const s of p.parentElement.children) {
@@ -2089,6 +2115,23 @@
     // Fertiges Video so gross zeigen wie beim Filmen. Snapchats Aufbau bleibt gleich, nur das Bild wird
     // vergroessert; die Knopfleiste darunter liegt dann auf dem Bild.
     let liveBox = null, grown = null;
+    // Vollbild: Kamera und fertige Aufnahme ohne Raender. Snapchat verschachtelt mehrere 9:16-Kaesten, alle muessen mit.
+    let fullOn = false;
+    function wide(cam, vid) {
+      const z = pageW() / ZIELBREITE;
+      // Der grosse runde Knopf heisst: Kamera ist noch nicht gestartet. Dann bleibt die Menueleiste sichtbar.
+      const idle = () => [...cam.querySelectorAll('button')].some(b => { const q = b.getBoundingClientRect(); return q.width > 110 * z && Math.abs(q.width - q.height) < 12 * z; });
+      const on = !!cam && store.get('scm-full', '1') === '1' && (!!vid || !idle());
+      if (!on || fullOn && !cam.classList.contains('scm-full')) for (const k of ['scm-full', 'scm-fill']) document.querySelectorAll('.' + k).forEach(e => e.classList.remove(k));
+      fullOn = on;
+      if (!on) return;
+      cam.classList.add('scm-full');
+      const min = cam.offsetWidth * 0.5;
+      for (const e of cam.querySelectorAll('div, video, img, canvas')) {
+        if (e.classList.contains('scm-fill') || e.offsetWidth < min || e.tagName === 'DIV' && !isCam(e) || e.closest('[role="listbox"], ul, form')) continue;
+        for (let p = e; p && p !== cam; p = p.parentElement) p.classList.add('scm-fill');
+      }
+    }
     function grow(cam, vid) {
       if (vid) { const q = cam.getBoundingClientRect(); if (q.width > 100) liveBox = { x: q.left + q.width / 2, y: q.top, w: q.width, page: pageW() }; }
       const clip = isClip(cam, vid);
