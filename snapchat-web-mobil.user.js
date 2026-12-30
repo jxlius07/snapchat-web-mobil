@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Snapchat Web Mobil
 // @description  Snapchat Web als Handy-Ansicht mit Menueleiste
-// @version      0.39
+// @version      0.40
 // @updateURL    https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @downloadURL  https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @match        https://web.snapchat.com/*
@@ -122,7 +122,7 @@
     return false;
   };
   let fed = 0;
-  setInterval(() => { if (D.scmRec && !D.scmDown && !active.size && performance.now() - fed > 1000) D.scmRec = ''; }, 500);
+  setInterval(() => { if (D.scmRec && !D.scmDown && performance.now() - fed > 1500) { D.scmRec = ''; log('Aufnahme-Zustand aufgehoben'); } }, 500);
   let quick = false, upAt = 0, late = 0; // upAt: Finger losgelassen
   const since = () => upAt ? ', ' + Math.round(performance.now() - upAt) + ' ms nach Loslassen' : '';
   const stopAll = () => { if (!D.scmDown) for (const f of [...active]) f(); };
@@ -281,7 +281,7 @@
     };
     let pressed = -1e9;
     const finger = () => !!D.scmDown || !!D.scmHold || performance.now() - pressed < 3000;
-    document.addEventListener('pointerdown', () => { pressed = performance.now(); }, true);
+    document.addEventListener('pointerdown', e => { if (e.clientY > innerHeight * 0.55 && preview()) pressed = performance.now(); }, true);
     class TrackProcessor {
       constructor(init) {
         const kind = init.track.kind;
@@ -294,13 +294,22 @@
           track = kind === 'video' ? preview() : null;
           if (kind === 'video') log('Ersatzspur ' + (track ? 'ja' : 'nein'));
         }
-        if (kind === 'video' && filming) { D.scmRec = '1'; voice = voiceOut = 0; }
+        if (kind === 'video' && filming) { fed = performance.now(); D.scmRec = '1'; voice = voiceOut = 0; }
         if (kind === 'audio') { voice++; log('Snapchat fordert Ton an'); }
         const stop = why => { if (!done) { done = true; log(kind + ' fertig (' + why + '): ' + count + ', verworfen ' + dropped + (kind === 'video' ? ', ' + (count * 1000 / (performance.now() - born)).toFixed(0) + ' B/s' : '')); clean(); } };
+        let end = null, thirst = 0;
         this.readable = new ReadableStream({
           start: c => {
             const quit = () => { active.delete(quit); if (!done) { stop('Aufnahme fertig'); try { c.close(); } catch (e) { /* egal */ } } };
+            end = quit;
             if (filming) active.add(quit);
+            // Holt niemand mehr Bilder ab, die Quelle nach 3 s schliessen. Sonst laeuft sie ewig nebenher.
+            const full = () => {
+              if (c.desiredSize > 0) { thirst = 0; return false; }
+              thirst = thirst || performance.now();
+              if (performance.now() - thirst > 3000 && !done) { log('Vergessene Bildquelle geschlossen'); quit(); }
+              return true;
+            };
             const put = f => {
               const lag = !done && kind === 'video' && filming && behind();
               if (lag) late++;
@@ -309,13 +318,13 @@
               c.enqueue(f);
             };
             const ended = () => { if (!done && track && track.readyState === 'ended') { stop('Spur zu Ende'); try { c.close(); } catch (e) { /* egal */ } } return done; };
-            try { (kind === 'video' ? video : audio)(put, ended); }
+            try { (kind === 'video' ? video : audio)(put, ended, full); }
             catch (e) { log(kind + ' FEHLER ' + e.name + ' ' + e.message); throw e; }
           },
-          cancel: () => stop('Snapchat')
+          cancel: () => { active.delete(end); stop('Snapchat'); }
         }, { highWaterMark: kind === 'video' && filming ? 8 : init.maxBufferSize || 30 });
 
-        function video(put, ended) {
+        function video(put, ended, full) {
           if (!track) throw new Error('keine Kamera');
           // Ohne Lens direkt von der Kamera: gleichmaessiger als der Umweg ueber Snapchats Vorschau
           const pv = [...document.querySelectorAll('video')].find(e => e.offsetWidth > 100 && e.srcObject && e.srcObject.getVideoTracks()[0]);
@@ -330,6 +339,7 @@
               log('Filmt direkt von der Kamera' + (taps.size ? ' (zweite Aufnahme)' : ''));
               const mine = (f, t) => {
                 if (ended()) return;
+                if (filming && full()) { dropped++; return; }
                 try { put(new VideoFrame(f, { timestamp: t })); }
                 catch (e) { if (!dropped++) log('Bild FEHLER ' + e.name + ' ' + e.message); }
               };
@@ -984,7 +994,20 @@
     };
   }
 
+  // Snapchat fragt die Kamera oft doppelt an. Dann dieselbe weitergeben, statt alles zweimal zu rechnen.
+  let opening = null;
   async function portrait(c, real) {
+    const d = c.video.deviceId, key = JSON.stringify([d || '', c.video.facingMode || '', D.scmLens || '']);
+    if (!c.audio && opening && opening.key === key && performance.now() - opening.at < 3000) {
+      const s = await opening.cam.then(x => x.share(), () => null);
+      if (s) { log('Kamera doppelt angefragt: geteilt'); return s; }
+    }
+    const cam = openPortrait(c, real);
+    cam.catch(() => {});
+    opening = { key, at: performance.now(), cam };
+    return (await cam).stream;
+  }
+  async function openPortrait(c, real) {
     const W = D.scmSmooth ? 720 : 1080, H = D.scmSmooth ? 1280 : 1920; // in dieser Groesse speichert Snapchat
     let src, raw;
     const v = document.createElement('video');
@@ -1153,7 +1176,11 @@
       t.getSettings = () => ({ ...orig, ...set(), deviceId: orig.deviceId, width: W, height: H });
       return t;
     };
-    return new MediaStream([wrap(cv.captureStream().getVideoTracks()[0]), ...src.getAudioTracks()]);
+    const lead = wrap(cv.captureStream().getVideoTracks()[0]);
+    return {
+      stream: new MediaStream([lead, ...src.getAudioTracks()]),
+      share: () => over || lead.readyState !== 'live' ? null : new MediaStream([lead.clone()])
+    };
   }
   }
   if (phone) {
@@ -1178,6 +1205,10 @@
       .scm-pane { width: 100% !important; min-width: 0 !important; height: var(--scm-h) !important;
         border: 0 !important; padding: 0 !important; }
       .scm-side { display: none !important; }
+      .scm-solo { grid-template-rows: minmax(0, 1fr) !important; grid-template-columns: minmax(0, 1fr) !important; }
+      .scm-solo-in { flex: 1 1 auto !important; width: 100% !important; height: 100% !important; max-height: none !important; }
+      .scm-pop { position: fixed !important; inset: 0 !important; width: 100% !important; height: var(--scm-h) !important; max-width: none !important;
+        max-height: none !important; margin: 0 !important; transform: none !important; z-index: 2147482000 !important; overflow: auto !important; background: #121212 !important; }
       .scm-cam img { object-fit: contain !important; }
       .scm-inner { padding: 0 !important; gap: 0 !important; grid-template-columns: minmax(0, 1fr) !important; }
       .scm-shell .ReactVirtualized__Grid, .scm-shell .ReactVirtualized__Grid__innerScrollContainer,
@@ -1309,7 +1340,7 @@
       });
       if (D.scmInfo) item('Snapchat bekommt: ' + (D.scmInfo || 'noch nicht gestartet') + (D.scmFps ? ' · ' + D.scmFps + ' Bilder/s' : ''), () => {});
       item('Layout-Info kopieren', () => { closeMenu(); copyLayout(); });
-      item('Version 0.39', () => {});
+      item('Version 0.40', () => {});
       item('Seite neu laden', () => location.reload());
     }
 
@@ -1371,8 +1402,8 @@
       h.textContent = title;
       const cam = findCam(), snaps = cam ? [...cam.querySelectorAll('video,img,canvas')].slice(0, 4)
         .map(e => e.tagName + (e.srcObject ? ' live' : '')).join(', ') : 'keine Kameraansicht';
-      t.textContent = 'Version 0.39 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
-        'Mikrofon: ' + (D.scmMic || '?') + ' · Tonmodus: ' + (D.scmSession || '?') + '\n' +
+      t.textContent = 'Version 0.40 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
+        'Mikrofon: ' + (D.scmMic || '?') + ' · Tonmodus: ' + (D.scmSession || '?') + ' · Ausloeser: ' + (store.get('scm-mouse', '1') === '1' ? 'Maus' : 'direkt') + '\n' +
         'Ansicht: ' + snaps + '\n' + 'Kennung: ' + navigator.userAgent.replace(/^.*?\) /, '').slice(0, 90) + '\n--- Kamera\n' +
         (D.scmLog || 'leer') + '\n--- Finger\n' + (touchLog.join('\n') || 'nichts');
       const full = t.textContent;
@@ -1444,7 +1475,7 @@
     // Snapchat meldet einen Kamerawechsel nicht: regelmaessig nachsehen
     let ran = false; // auch ohne erkannten Finger nach dem Video auf 1x
     setInterval(() => { if (D.scmRec) ran = true; else if (ran) { ran = false; unzoom = Date.now(); } }, 300);
-    setInterval(() => { if (chat && !D.scmRec && view === 'chat' && !document.getElementById('scm-own')) camera(); }, 500);
+    setInterval(() => { if (chat && !(D.scmRec && liveVideo(findCam())) && view === 'chat' && !document.getElementById('scm-own')) camera(); }, 500);
     const wait = ms => new Promise(ok => setTimeout(ok, ms));
     const TARGET = { ultra: 0.5, main: 1, tele: 3 };
     const range = () => (D.scmZoomRange || '').split(',').map(Number);
@@ -1909,20 +1940,30 @@
       if (side) {
         if (view === 'chat' && side.isConnected && shows(sideFor)) return; // nichts geaendert
         side.classList.remove('scm-side');
+        for (const k of ['scm-solo', 'scm-solo-in']) document.querySelectorAll('.' + k).forEach(e => e.classList.remove(k));
         side = sideFor = null;
       }
       if (view !== 'chat') return;
       const box = [...chat.querySelectorAll('input, textarea, [contenteditable="true"], [role="textbox"]')]
         .filter(e => shows(e) && !e.closest('.swiper-vertical'));
       if (box.length < 2) return;
-      const a = box[0], b = box[box.length - 1];
+      const name = e => (e.placeholder || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('aria-placeholder') || '') + ' ' + (e.getAttribute('data-placeholder') || '') + ' ' + (e.parentElement && e.parentElement.textContent.length < 60 ? e.parentElement.textContent : '');
+      // "Auf Snap antworten" gehoert zum Snap, das andere Feld zum Chat. Die Reihenfolge ist nicht fest.
+      const reply = box.find(e => /(auf|to) (den |the |a )?snap|snap antworten/i.test(name(e)));
+      const a = reply || box[0], b = reply ? box.filter(e => e !== reply && !reply.contains(e) && !e.contains(reply)).pop() : box[box.length - 1];
+      if (!b) return;
       let p = b;
       while (p.parentElement && !p.parentElement.contains(a)) p = p.parentElement;
       if (p === b || p.contains(a) || p.getBoundingClientRect().height < innerHeight * 0.25) return;
       // Nur ein echter Chat hat ein Feld fuer Anhaenge. Empfaengerliste und Text auf dem Snap nicht.
-      if (!p.querySelector('input[type="file"]')) return;
+      if (!reply && !p.querySelector('input[type="file"]')) return;
       side = p; sideFor = a;
       p.classList.add('scm-side');
+      // Bleibt der Platz vom Chat leer, den Snap darauf ausdehnen
+      const up = p.parentElement;
+      let snap = a;
+      while (snap.parentElement && snap.parentElement !== up) snap = snap.parentElement;
+      if (snap.getBoundingClientRect().height < up.getBoundingClientRect().height * 0.8) { up.classList.add('scm-solo'); snap.classList.add('scm-solo-in'); }
     }
 
     let watched = null, stuck = 0, healed = 0, ok0 = '';
@@ -2045,7 +2086,7 @@
 
     function check() {
       // Beim Halten des Ausloesers aendert sich am Aufbau nichts, die Pruefung kostet aber Bilder. Danach nachholen.
-      if (D.scmRec) { clearTimeout(timer); timer = setTimeout(check, 400); return; }
+      if (D.scmRec && liveVideo(findCam())) { clearTimeout(timer); timer = setTimeout(check, 400); return; }
       viewport();
       if (shell && shell.isConnected && list.isConnected && chat.isConnected) return camera();
       const grid = document.querySelector('.ReactVirtualized__Grid');
@@ -2204,6 +2245,37 @@
       show(view);
       dispatchEvent(new Event('resize'));
     }
+
+    // Fenster aus der Kopfzeile der Chatliste (z. B. Freunde hinzufuegen) oeffnet Snapchat dort, wo am Computer
+    // Platz ist. Auf dem Handy liegt das neben dem Bild oder im ausgeblendeten Bereich. Dann sichtbar machen.
+    const about = e => e.textContent.slice(0, 400) + [...e.querySelectorAll('input, [aria-label]')].slice(0, 12).map(x => ' ' + (x.placeholder || '') + ' ' + (x.getAttribute('aria-label') || '')).join('');
+    const seen = e => {
+      const q = e.getBoundingClientRect(), w = Math.min(q.right, innerWidth) - Math.max(q.left, 0), h = Math.min(q.bottom, innerHeight) - Math.max(q.top, 0);
+      if (q.width < 80 || q.height < 80 || w < q.width * 0.8 || h < Math.min(q.height, innerHeight) * 0.5) return false;
+      const t = document.elementFromPoint(q.left + q.width / 2, Math.max(q.top, 0) + h / 2);
+      return !!t && (e.contains(t) || t.contains(e));
+    };
+    document.addEventListener('click', e => {
+      const from = view === 'list' && list && list.contains(e.target) && !e.target.closest('.ReactVirtualized__Grid') && e.target.closest('button, [role="button"], a');
+      if (!from) return;
+      const fresh = new Set(), mo = new MutationObserver(l => { for (const m of l) for (const n of m.addedNodes) if (n.nodeType === 1 && !/^scm-/.test(n.id)) fresh.add(n); });
+      mo.observe(document.body, { childList: true, subtree: true });
+      setTimeout(() => {
+        mo.disconnect();
+        if (view !== 'list') return;
+        const found = [...fresh].filter(n => n.isConnected && !n.closest('.ReactVirtualized__Grid') && n.querySelector('input, button, [role="button"]') && /freund|friend|hinzuf|anfrage|request/i.test(about(n)));
+        const n = found.find(x => !found.some(y => y !== x && y.contains(x)));
+        if (!n) { note('Knopf in der Liste: kein neues Fenster (' + fresh.size + ')'); return; }
+        const q = n.getBoundingClientRect(), at = [q.left, q.top, q.width, q.height].map(Math.round).join();
+        if (seen(n)) { note('Fenster sichtbar ' + at); return; }
+        if (chat.contains(n)) { show('chat'); note('Fenster im Chatbereich ' + at); return; }
+        // Eine leere Huelle ueber der ganzen Seite nicht anfassen, sondern das eigentliche Fenster darin
+        let w = n;
+        while (w.children.length === 1 && w.firstElementChild.querySelector('input, button')) w = w.firstElementChild;
+        w.classList.add('scm-pop');
+        note('Fenster geholt ' + at + ' -> ' + (seen(w) ? 'sichtbar' : 'NICHT sichtbar'));
+      }, 700);
+    }, true);
 
     // Nur Groessen und Klassen, keine Namen oder Nachrichten.
     function copyLayout() {
