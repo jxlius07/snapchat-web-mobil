@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Snapchat Web Mobil
 // @description  Snapchat Web als Handy-Ansicht mit Menueleiste
-// @version      0.45
+// @version      0.46
 // @updateURL    https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @downloadURL  https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @match        https://web.snapchat.com/*
@@ -334,7 +334,7 @@
             const a = tiny(pv), same = apart(a, tiny(sharp.cv)), flipped = apart(a, tiny(sharp.cv, true));
             if (Math.min(same, flipped) < 16) {
               const turn = turned(pv, same, flipped), W = small() ? 720 : 1080, H = W * 16 / 9;
-              if (!film || film.c.width !== W) { film = { c: plain(W, H), at: -1 }; film.x = film.c.getContext('2d', { alpha: false }); }
+              filmBox(W, H);
               if (!taps.size) startFilm(W, H, turn);
               log('Filmt direkt von der Kamera' + (taps.size ? ' (zweite Aufnahme)' : ''));
               const mine = (f, t) => {
@@ -868,8 +868,22 @@
   }
   function startFilm(W, H, turn) {
     Object.assign(film, { turn, first: null, zero: 0, before: 0, busy: 0, lost: 0, cost: 0, n: 0, gap: 0, last: 0, checked: false, seen: 0, begun: performance.now(), avg: 0, miss: 0, gone: 0, skipped: 0 });
-    film.way = sharp.cv.width === W && !turn ? 'Direkt' : helper() ? 'Prozess' : 'Zeichnen';
+    film.way = sharp.cv.width === W && !turn ? 'Direkt' : film.gp && film.gp.ok() && sharp.gpu ? 'Chip' : helper() ? 'Prozess' : 'Zeichnen';
+    seen.length = 0; seenAt = 0;
   }
+  // Flaechen zum Filmen. Die zweite Grafikchip-Flaeche liefert Full HD richtig herum, ohne Umweg ueber den Hauptspeicher.
+  let filmChip = true;
+  function filmBox(W, H) {
+    if (film && film.c.width === W) return;
+    if (film && film.gp) film.gp.free();
+    film = { c: plain(W, H), at: -1 };
+    film.x = film.c.getContext('2d', { alpha: false });
+    if (!filmChip || !sharp || !sharp.gpu) return;
+    try { film.gc = plain(W, H); film.gp = chip(film.gc); } catch (e) { film.gp = null; }
+  }
+  // So sah die Vorschau aus (verkleinert): zum Vergleich mit der fertigen Aufnahme
+  const seen = [];
+  let seenAt = 0;
   function out(f, t) { for (const g of [...taps]) g(f, t); f.close(); }
   function shoot(meta) {
     const now = performance.now(), W = film.c.width, H = film.c.height;
@@ -886,6 +900,17 @@
     t = film.before = Math.max(Math.round(t), film.before + 1000);
     try {
       if (film.way === 'Direkt') out(new VideoFrame(sharp.cv, { timestamp: t }), t); // Vorschaubild ist schon fertig gezeichnet
+      else if (film.way === 'Chip') {
+        if (!film.gp.ok()) throw new Error('Grafikchip weg');
+        sharp.gl(film.gp, W, H, film.turn);
+        if (!film.checked) { // zeigt der Grafikchip dasselbe wie der alte Weg?
+          film.checked = true;
+          sharp.paint(film.x, W, H, film.turn);
+          const d = apart(tiny(film.gc), tiny(film.c));
+          if (d > 25) throw new Error('anderes Bild (' + d.toFixed(0) + ')');
+        }
+        out(new VideoFrame(film.gc, { timestamp: t }), t);
+      }
       else if (film.way === 'Prozess' && now - Math.max(film.seen, film.begun) > 1500) noHelper('antwortet nicht');
       if (film.way === 'Prozess') {
         if (film.busy > 2) { film.lost++; return; }
@@ -899,8 +924,10 @@
         out(new VideoFrame(film.c, { timestamp: t }), t);
       }
       film.n++;
+      if (seen.length < 14 && now - seenAt > 600) { seenAt = now; seen.push(tiny(sharp.cv, sure)); }
     } catch (e) {
-      if (film.way === 'Prozess') noHelper(e.name + ' ' + e.message);
+      if (film.way === 'Chip') { film.way = 'Zeichnen'; filmChip = false; log('Filmen ueber Grafikchip: ' + e.message + ', filme ohne'); }
+      else if (film.way === 'Prozess') noHelper(e.name + ' ' + e.message);
       else if (film.way === 'Direkt') { film.way = 'Zeichnen'; log('Direkter Weg FEHLER ' + e.name + ' ' + e.message); }
       else if (!film.lost++) log('Bild FEHLER ' + e.name + ' ' + e.message);
     }
@@ -955,18 +982,22 @@
   }
   const visible = () => [...document.querySelectorAll('video')].find(e => e.offsetWidth > 100 && e.srcObject && e.srcObject.getVideoTracks()[0]);
   // Kontrolle am Ergebnis: Ist die fertige Aufnahme andersherum als die Vorschau davor, ab jetzt umgekehrt liefern.
-  let before = null;
+  let before = null, tries = 0;
   setInterval(() => {
     try {
       const pv = visible();
-      if (pv) { if (!taps.size && D.scmCam && pv.videoWidth && !pv.paused) before = tiny(pv, cssFlip(pv)); return; }
+      if (pv) { if (!taps.size && D.scmCam && pv.videoWidth && !pv.paused) { before = tiny(pv, cssFlip(pv)); tries = 0; } return; }
       if (!before || taps.size) return;
       const r = [...document.querySelectorAll('.scm-cam img, .scm-cam video')].find(e => e.offsetWidth > 100 && !e.srcObject && /^(blob|data):/.test(e.currentSrc || e.src));
-      if (!r || (r.tagName === 'IMG' ? !r.complete || !r.naturalWidth : r.readyState < 2 || r.currentTime > 0.8)) return;
-      const same = apart(before, tiny(r)), flipped = apart(before, tiny(r, true));
-      before = null;
-      const clear = Math.min(same, flipped) < 20 && Math.abs(same - flipped) >= 5, wrong = clear && flipped < same;
-      log('Fertige Aufnahme: ' + (clear ? wrong ? 'andersherum als die Vorschau' : 'wie die Vorschau' : 'nicht messbar') + ' (' + same.toFixed(0) + '/' + flipped.toFixed(0) + (cssFlip(r) ? ', Anzeige dreht' : '') + ')');
+      if (!r || (r.tagName === 'IMG' ? !r.complete || !r.naturalWidth : r.readyState < 2)) return;
+      // Beim Video bewegt sich das Bild: mit allen gemerkten Bildern vergleichen und mehrmals versuchen
+      const css = cssFlip(r), now = tiny(r, css), back = tiny(r, !css), all = r.tagName === 'VIDEO' && seen.length ? seen : [before];
+      const same = Math.min(...all.map(x => apart(x, now))), flipped = Math.min(...all.map(x => apart(x, back)));
+      const clear = Math.min(same, flipped) < 16 && Math.abs(same - flipped) >= 6;
+      if (!clear && ++tries < 25) return;
+      const wrong = clear && flipped < same;
+      before = null; seen.length = 0;
+      log('Fertige Aufnahme: ' + (clear ? wrong ? 'andersherum als die Vorschau' : 'wie die Vorschau' : 'nicht messbar') + ' (' + same.toFixed(0) + '/' + flipped.toFixed(0) + (css ? ', Anzeige dreht' : '') + ')');
       if (!wrong || localStorage.getItem('scm-rec-hand') === '1') return;
       D.scmRecTurn = D.scmRecTurn ? '' : '1';
       localStorage.setItem('scm-rec-turn', D.scmRecTurn);
@@ -1049,6 +1080,7 @@
         g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
         g.flush();
       },
+      ok: () => !!at && !gone,
       free() { gone = true; const l = g.getExtension('WEBGL_lose_context'); if (l) l.loseContext(); }
     };
   }
@@ -1207,6 +1239,10 @@
       const w = v.videoWidth, h = v.videoHeight, s = spec(), k = Math.max(W / w, H / h) * s.z;
       gpu.draw(v, w * k / W * (s.m ? -1 : 1), h * k / H);
     }
+    function gl(g, W, H, turn) {
+      const w = v.videoWidth, h = v.videoHeight, s = spec(turn), k = Math.max(W / w, H / h) * s.z;
+      g.draw(v, w * k / W * (s.m ? -1 : 1), h * k / H);
+    }
     // Zeichnet das aktuelle Kamerabild formatfuellend, fuer Vorschau und Foto gleich
     function paint(x, W, H, turn) {
         const w = v.videoWidth, h = v.videoHeight;
@@ -1219,9 +1255,10 @@
     draw();
     votes = 0; vote = null;
     const look = setInterval(() => { if (over) clearInterval(look); else if (sharp === self) learn(cv); }, 300);
-    const self = { cv, gpu: !!gpu, paint, spec, frame: timestamp => new VideoFrame(v, { timestamp }), on: () => !over && v.videoWidth > 0 };
+    const self = { cv, gpu: !!gpu, paint, spec, gl, frame: timestamp => new VideoFrame(v, { timestamp }), on: () => !over && v.videoWidth > 0 };
     if (!taps.size) sharp = self;
-    log('Kamera offen: ' + ++cams);
+    log('Kamera offen: ' + ++cams + (front ? ', Selfie' : ', hinten') + ', soll ' + (front && D.scmSelfie ? 'wie im Spiegel' : 'richtig herum') + (D.scmTurn ? ', umgedreht' : ''));
+    if (self === sharp) setTimeout(() => { if (!over && !taps.size) filmBox(small() ? 720 : 1080, small() ? 1280 : 1920); }, 700); // vorbereiten, sonst stockt der Anfang
     D.scmInfo = `Foto und Video 1080x1920, Vorschau ${W}x${H} (Sensor ${v.videoWidth}x${v.videoHeight})` + (native ? ' Zoom echt' : ' Zoom digital');
     // Echte Kamera ausschalten, sobald die letzte Kopie gestoppt ist.
     const wrap = t => {
@@ -1421,7 +1458,7 @@
       });
       if (D.scmInfo) item('Snapchat bekommt: ' + (D.scmInfo || 'noch nicht gestartet') + (D.scmFps ? ' · ' + D.scmFps + ' Bilder/s' : ''), () => {});
       item('Layout-Info kopieren', () => { closeMenu(); copyLayout(); });
-      item('Version 0.45', () => {});
+      item('Version 0.46', () => {});
       item('Seite neu laden', () => location.reload());
     }
 
@@ -1483,7 +1520,7 @@
       h.textContent = title;
       const cam = findCam(), snaps = cam ? [...cam.querySelectorAll('video,img,canvas')].slice(0, 4)
         .map(e => e.tagName + (e.srcObject ? ' live' : '')).join(', ') : 'keine Kameraansicht';
-      t.textContent = 'Version 0.45 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
+      t.textContent = 'Version 0.46 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
         'Mikrofon: ' + (D.scmMic || '?') + ' · Tonmodus: ' + (D.scmSession || '?') + ' · Ausloeser: ' + (store.get('scm-mouse', '1') === '1' ? 'Maus' : 'direkt') + '\n' +
         'Ansicht: ' + snaps + '\n' + 'Kennung: ' + navigator.userAgent.replace(/^.*?\) /, '').slice(0, 90) + '\n--- Kamera\n' +
         (D.scmLog || 'leer') + '\n--- Finger\n' + (touchLog.join('\n') || 'nichts');
