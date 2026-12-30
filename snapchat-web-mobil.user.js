@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Snapchat Web Mobil
 // @description  Snapchat Web als Handy-Ansicht mit Menueleiste
-// @version      0.42
+// @version      0.43
 // @updateURL    https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @downloadURL  https://raw.githubusercontent.com/jxlius07/snapchat-web-mobil/main/snapchat-web-mobil.user.js
 // @match        https://web.snapchat.com/*
@@ -333,7 +333,7 @@
           if (filming && pv && sharp && sharp.on() && D.scmCam) {
             const a = tiny(pv), same = apart(a, tiny(sharp.cv)), flipped = apart(a, tiny(sharp.cv, true));
             if (Math.min(same, flipped) < 16) {
-              const turn = flipped < same, W = small() ? 720 : 1080, H = W * 16 / 9;
+              const turn = turned(pv, same, flipped), W = small() ? 720 : 1080, H = W * 16 / 9;
               if (!film || film.c.width !== W) { film = { c: plain(W, H), at: -1 }; film.x = film.c.getContext('2d', { alpha: false }); }
               if (!taps.size) startFilm(W, H, turn);
               log('Filmt direkt von der Kamera' + (taps.size ? ' (zweite Aufnahme)' : ''));
@@ -362,7 +362,9 @@
           v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:.01;pointer-events:none';
           v.srcObject = new MediaStream([track]);
           document.body.append(v);
-          const big = filming && D.scmCam && !small() ? plain(1080, 1920) : null, bx = big && big.getContext('2d', { alpha: false });
+          const css = filming && !!pv && cssFlip(pv); // Vorschau erst beim Anzeigen gespiegelt: Aufnahme genauso drehen
+          const big = filming && D.scmCam && (css || !small()) ? plain(small() ? 720 : 1080, small() ? 1280 : 1920) : null, bx = big && big.getContext('2d', { alpha: false });
+          if (css && bx) bx.setTransform(-1, 0, 0, 1, big.width, 0);
           let last = 0;
           const next = () => v.requestVideoFrameCallback ? v.requestVideoFrameCallback(tick) : requestAnimationFrame(tick);
           const tick = () => {
@@ -371,7 +373,7 @@
             if (v.videoWidth && t - last >= 20000) {
               last = t;
               try {
-                if (bx && Math.abs(v.videoWidth / v.videoHeight - 9 / 16) < 0.01) { bx.drawImage(v, 0, 0, 1080, 1920); put(new VideoFrame(big, { timestamp: t })); }
+                if (bx && Math.abs(v.videoWidth / v.videoHeight - 9 / 16) < 0.01) { bx.drawImage(v, 0, 0, big.width, big.height); put(new VideoFrame(big, { timestamp: t })); }
                 else put(new VideoFrame(v, { timestamp: t }));
               }
               catch (e) { if (!dropped++) log('Bild FEHLER ' + e.name + ' ' + e.message); }
@@ -917,6 +919,28 @@
     for (let i = 0; i < a.length; i++) if (i % 4 < 3) d += Math.abs(a[i] - b[i]);
     return d / (a.length * 0.75);
   };
+  // Wird ein Element erst beim Anzeigen gespiegelt? Dann stehen seine Rohdaten andersherum als das, was man sieht.
+  const cssFlip = e => {
+    let f = false;
+    for (let p = e; p && p !== document.documentElement; p = p.parentElement) {
+      const k = getComputedStyle(p);
+      if (k.transform && k.transform !== 'none') { const m = new DOMMatrix(k.transform); if (m.a * m.d - m.b * m.c < 0) f = !f; }
+      const q = /^[-\d.]/.test(k.scale || '') ? k.scale.split(' ').map(Number) : [1];
+      if (q.length > 1 && q[0] * q[1] < 0) f = !f;
+      if (/^y -?180deg$/.test(k.rotate || '')) f = !f;
+    }
+    return f;
+  };
+  // Ist die sichtbare Vorschau das Spiegelbild unserer Kameraflaeche? Aufnahmen muessen so herum sein wie die Vorschau.
+  // Bei fast symmetrischen Bildern laesst sich das nicht messen, dann gilt das letzte sichere Ergebnis.
+  let sure = true;
+  function turned(pv, same, flipped) {
+    const css = cssFlip(pv);
+    if (Math.abs(same - flipped) >= 3) sure = (flipped < same) !== css;
+    log('Richtung: ' + (sure ? 'gespiegelt' : 'gleich') + ' (' + same.toFixed(0) + '/' + flipped.toFixed(0) + (css ? ', Anzeige dreht' : '') + ')');
+    return sure;
+  }
+  const visible = () => [...document.querySelectorAll('video')].find(e => e.offsetWidth > 100 && e.srcObject && e.srcObject.getVideoTracks()[0]);
   function better(c) {
     try {
       if (!sharp || !sharp.on() || !D.scmCam || c === sharp.cv || c.width !== sharp.cv.width || c.height !== sharp.cv.height) return null;
@@ -925,7 +949,10 @@
       const a = tiny(c), same = apart(a, tiny(full)), flipped = apart(a, tiny(full, true));
       log('Foto: Abstand ' + Math.min(same, flipped).toFixed(1) + (Math.min(same, flipped) < 16 ? ', scharf ersetzt' : ', Snapchats Bild behalten'));
       if (Math.min(same, flipped) >= 16) return null;
-      if (same <= flipped) return full;
+      const pv = visible(), p = pv && pv.videoWidth ? tiny(pv) : null;
+      const ps = p ? apart(p, tiny(full)) : 99, pf = p ? apart(p, tiny(full, true)) : 99;
+      // Mit sichtbarer Vorschau entscheidet sie. Ist sie schon weg, entscheidet Snapchats Bild.
+      if (Math.min(ps, pf) < 16 ? !turned(pv, ps, pf) : Math.abs(same - flipped) >= 3 ? same < flipped : !sure) return full;
       const m = plain(1080, 1920), x = m.getContext('2d');
       x.setTransform(-1, 0, 0, 1, 1080, 0);
       x.drawImage(full, 0, 0);
@@ -1350,7 +1377,7 @@
       });
       if (D.scmInfo) item('Snapchat bekommt: ' + (D.scmInfo || 'noch nicht gestartet') + (D.scmFps ? ' · ' + D.scmFps + ' Bilder/s' : ''), () => {});
       item('Layout-Info kopieren', () => { closeMenu(); copyLayout(); });
-      item('Version 0.42', () => {});
+      item('Version 0.43', () => {});
       item('Seite neu laden', () => location.reload());
     }
 
@@ -1412,7 +1439,7 @@
       h.textContent = title;
       const cam = findCam(), snaps = cam ? [...cam.querySelectorAll('video,img,canvas')].slice(0, 4)
         .map(e => e.tagName + (e.srcObject ? ' live' : '')).join(', ') : 'keine Kameraansicht';
-      t.textContent = 'Version 0.42 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
+      t.textContent = 'Version 0.43 · ' + (D.scmInfo || 'Kamerateil laeuft nicht') + ' · ' + (D.scmFps || '?') + ' B/s (' + (D.scmLoad || '?') + ')\n' +
         'Mikrofon: ' + (D.scmMic || '?') + ' · Tonmodus: ' + (D.scmSession || '?') + ' · Ausloeser: ' + (store.get('scm-mouse', '1') === '1' ? 'Maus' : 'direkt') + '\n' +
         'Ansicht: ' + snaps + '\n' + 'Kennung: ' + navigator.userAgent.replace(/^.*?\) /, '').slice(0, 90) + '\n--- Kamera\n' +
         (D.scmLog || 'leer') + '\n--- Finger\n' + (touchLog.join('\n') || 'nichts');
